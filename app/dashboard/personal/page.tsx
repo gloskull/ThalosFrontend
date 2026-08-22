@@ -24,6 +24,8 @@ import {
   ContactsSection,
 } from "@/components/dashboard"
 import { getProfileByWallet, type Profile } from "@/lib/actions/profile"
+import { getKycStatus, startKycSession, type KycStatus } from "@/lib/api/kyc"
+import { canStartKycSession, buildCreateKycSessionDto, isKycVerified, nextKycStatusAfterSessionStart } from "@/lib/kyc"
 import { AgreementsView } from "@/components/agreements/agreements-view"
 import { ContactSelector } from "@/components/agreements/contact-selector"
 import { AgreementChat } from "@/components/agreements/agreement-chat"
@@ -201,6 +203,7 @@ function UseCaseIcon({ icon, className }: { icon: string; className?: string }) 
 const sidebarItems = [
   { id: "create", label: "Create Agreement", icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg> },
   { id: "agreements", label: "Agreements", icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/></svg> },
+  { id: "verification", label: "Identity Verification", icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg> },
   { id: "wallets", label: "My Wallet", icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="1" y="4" width="22" height="16" rx="2"/><path d="M1 10h22"/></svg> },
   { id: "analytics", label: "Analytics", icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20v-6"/></svg> },
 ]
@@ -352,6 +355,17 @@ export default function PersonalDashboardPage() {
   const [userProfile, setUserProfile] = useState<Profile | null>(null);
   const [showEditProfile, setShowEditProfile] = useState(false);
 
+  /* ── Person KYC state ── */
+  const [kycStatus, setKycStatus] = useState<KycStatus>("not_started")
+  const [kycSubmitting, setKycSubmitting] = useState(false)
+  const [kycError, setKycError] = useState<string | null>(null)
+  const [kycFirstName, setKycFirstName] = useState("")
+  const [kycLastName, setKycLastName] = useState("")
+  const [kycCountry, setKycCountry] = useState("")
+  const [kycEmail, setKycEmail] = useState("")
+  const [kycFailureReason, setKycFailureReason] = useState<string | null>(null)
+  const [kycSessionExpired, setKycSessionExpired] = useState(false)
+
   // Fetch user profile
   useEffect(() => {
     async function fetchProfile() {
@@ -362,6 +376,62 @@ export default function PersonalDashboardPage() {
     }
     fetchProfile();
   }, [walletAddress]);
+
+  const userId = userProfile?.id || socialUser?.id || walletAddress
+  const refreshKycStatus = useCallback(async (id: string) => {
+    if (!id) return
+    const res = await getKycStatus(id, token)
+    if (res.success && res.data) {
+      setKycStatus(res.data.status)
+      setKycFailureReason(res.data.failureReason ?? null)
+      setKycSessionExpired(res.data.sessionExpired ?? false)
+      if (res.data.user) {
+        if (res.data.user.firstName) setKycFirstName(res.data.user.firstName)
+        if (res.data.user.lastName) setKycLastName(res.data.user.lastName)
+        if (res.data.user.country) setKycCountry(res.data.user.country)
+        if (res.data.user.email) setKycEmail(res.data.user.email)
+      }
+    }
+  }, [token])
+
+  useEffect(() => {
+    if (!userId) return
+    refreshKycStatus(userId)
+    const interval = setInterval(() => {
+      if (kycStatus === "pending" || kycStatus === "in_review") {
+        refreshKycStatus(userId)
+      }
+    }, 10000)
+    return () => clearInterval(interval)
+  }, [userId, kycStatus, refreshKycStatus])
+
+  const handleStartKycSession = async () => {
+    if (!walletAddress) {
+      setKycError("Please connect your wallet first.")
+      return
+    }
+    setKycSubmitting(true)
+    setKycError(null)
+    try {
+      const dto = buildCreateKycSessionDto(walletAddress, {
+        first_name: kycFirstName,
+        last_name: kycLastName,
+        country: kycCountry,
+        email: kycEmail,
+      })
+      const res = await startKycSession(dto, token)
+      if (res.success && res.data) {
+        setKycStatus(res.data.status || nextKycStatusAfterSessionStart())
+        if (res.data.failureReason) setKycFailureReason(res.data.failureReason)
+      } else {
+        setKycError(res.error || "Failed to start verification session")
+      }
+    } catch (err: unknown) {
+      setKycError(err instanceof Error ? err.message : "An error occurred starting verification")
+    } finally {
+      setKycSubmitting(false)
+    }
+  }
 
   /* ── Agreements filter/sort state ── */
   const [searchQuery, setSearchQuery] = useState("")
@@ -1270,6 +1340,117 @@ const res = await getEscrowsByRole({ role: "approver", address: walletAddress },
               </div>
 )
   })()}
+
+          {/* ══════ PERSON KYC VERIFICATION ══════ */}
+          {activeSection === "verification" && (
+            <div className="mx-auto max-w-4xl animate-in fade-in slide-in-from-bottom-2 duration-300">
+              <div className="mb-6 flex items-center justify-between">
+                <div>
+                  <h1 className="text-2xl font-semibold text-white">Identity Verification (KYC)</h1>
+                  <p className="mt-1 text-sm text-white/50">Personal identity verification for individual account compliance.</p>
+                </div>
+                <div className={cn(
+                  "flex items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-semibold",
+                  kycStatus === "verified" ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400" :
+                  kycStatus === "in_review" || kycStatus === "pending" ? "border-amber-500/30 bg-amber-500/10 text-amber-400" :
+                  kycStatus === "rejected" ? "border-rose-500/30 bg-rose-500/10 text-rose-400" :
+                  "border-white/20 bg-white/5 text-white/60"
+                )}>
+                  <span className={cn("h-2 w-2 rounded-full",
+                    kycStatus === "verified" ? "bg-emerald-400" :
+                    kycStatus === "in_review" || kycStatus === "pending" ? "bg-amber-400 animate-pulse" :
+                    kycStatus === "rejected" ? "bg-rose-400" :
+                    "bg-white/40"
+                  )} />
+                  <span className="capitalize">{kycStatus.replace("_", " ")}</span>
+                </div>
+              </div>
+
+              {kycSessionExpired && (
+                <div className="mb-6 rounded-xl border border-rose-500/20 bg-rose-500/10 p-4 text-sm text-rose-300">
+                  Your previous verification session has expired. Please restart the process below.
+                </div>
+              )}
+
+              {kycError && (
+                <div className="mb-6 rounded-xl border border-rose-500/20 bg-rose-500/10 p-4 text-sm text-rose-300">
+                  {kycError}
+                </div>
+              )}
+
+              {kycFailureReason && kycStatus === "rejected" && (
+                <div className="mb-6 rounded-xl border border-rose-500/20 bg-rose-500/10 p-4 text-sm text-rose-300">
+                  <strong>Verification Rejected:</strong> {kycFailureReason}
+                </div>
+              )}
+
+              <div className="rounded-2xl border border-white/10 bg-[#0c1220] p-6 shadow-[0_8px_32px_rgba(0,0,0,0.4),inset_0_1px_0_rgba(255,255,255,0.05)]">
+                {kycStatus === "verified" ? (
+                  <div className="py-8 text-center">
+                    <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-emerald-500/10 text-emerald-400">
+                      <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="20 6 9 17 4 12"/></svg>
+                    </div>
+                    <h2 className="text-xl font-bold text-white">Your Identity is Verified</h2>
+                    <p className="mt-2 text-sm text-white/50">You have completed personal KYC verification on Thalos.</p>
+                  </div>
+                ) : (
+                  <div className="space-y-6">
+                    <div>
+                      <h2 className="text-lg font-semibold text-white">Personal Information</h2>
+                      <p className="text-xs text-white/40">Provide your personal details to start or update individual verification.</p>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                      <FormInput
+                        label="First Name"
+                        value={kycFirstName}
+                        onChange={setKycFirstName}
+                        placeholder="John"
+                        disabled={kycSubmitting || kycStatus === "in_review" || kycStatus === "pending"}
+                      />
+                      <FormInput
+                        label="Last Name"
+                        value={kycLastName}
+                        onChange={setKycLastName}
+                        placeholder="Doe"
+                        disabled={kycSubmitting || kycStatus === "in_review" || kycStatus === "pending"}
+                      />
+                      <FormInput
+                        label="Country"
+                        value={kycCountry}
+                        onChange={setKycCountry}
+                        placeholder="United States"
+                        disabled={kycSubmitting || kycStatus === "in_review" || kycStatus === "pending"}
+                      />
+                      <FormInput
+                        label="Email Address"
+                        value={kycEmail}
+                        onChange={setKycEmail}
+                        placeholder="john@example.com"
+                        type="email"
+                        disabled={kycSubmitting || kycStatus === "in_review" || kycStatus === "pending"}
+                      />
+                    </div>
+
+                    <div className="pt-4 border-t border-white/10 flex items-center justify-between">
+                      <div className="text-xs text-white/40">
+                        {kycStatus === "in_review" || kycStatus === "pending"
+                          ? "Verification session is currently active and under review."
+                          : "Start a verification session to verify your personal account."}
+                      </div>
+                      <Button
+                        onClick={handleStartKycSession}
+                        disabled={kycSubmitting || !walletAddress || kycStatus === "in_review" || kycStatus === "pending"}
+                        className="rounded-full bg-[#f0b400] px-6 text-sm font-semibold text-background hover:bg-[#d4a000] disabled:opacity-40"
+                      >
+                        {kycSubmitting ? "Submitting..." : kycStatus === "in_review" || kycStatus === "pending" ? "Verification In Review" : "Start Person KYC"}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* ══════ RAMPS (On-ramp / Off-ramp) ═���════ */}
           {activeSection === "ramps" && (
